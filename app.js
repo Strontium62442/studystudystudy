@@ -64,6 +64,7 @@ const practiceDraftKey=(chapter)=>'mechanics-practice-draft:'+chapter;
 const examDraftKey='mechanics-exam-draft';
 const examRecordPrefix='mechanics-exam-record:';
 const examRecordKey=(id)=>examRecordPrefix+id;
+let studySync, showPairingCode=false;
 
 function readStorage(key){
   if(tempStorage.has(key)) return tempStorage.get(key);
@@ -71,7 +72,8 @@ function readStorage(key){
   catch { storageIssue=true; return null; }
 }
 
-function writeStorage(key,value){
+function writeStorage(key,value,track=true){
+  const previous=track&&key===favoriteKey?readJson(key):null;
   try {
     if(value===null) localStorage.removeItem(key);
     else localStorage.setItem(key,value);
@@ -80,6 +82,7 @@ function writeStorage(key,value){
     storageIssue=true;
     tempStorage.set(key,value);
   }
+  if(track&&studySync) recordStudyChange(key,value,previous);
 }
 
 function readJson(key){
@@ -236,6 +239,7 @@ function examRecords(){
 }
 
 function mistakeNotebook(){
+  if(studySync?.rows) return syncedNotebook(studySync.rows);
   const saved=readJson(mistakeKey);
   const state=saved??{entries:{},examIds:[]};
   if(!saved){
@@ -256,6 +260,91 @@ function mistakeNotebook(){
   }
   if(!saved||pending.length) writeJson(mistakeKey,state);
   return state;
+}
+
+function legacyStudyRows(){
+  const {entries,examIds}=mistakeNotebook();
+  const drafts=[examDraftKey,...storedKeys('mechanics-practice-draft:')];
+  return [
+    ...Array.from(practiceResults(),([id,result])=>['practice:'+id,result]),
+    ...Array.from(favoriteQuestions(),id=>['favorite:'+id,true]),
+    ...drafts.map(key=>['draft:'+key,readJson(key)]).filter(([,draft])=>draft?.id),
+    ...examRecords().map(record=>['exam:'+record.id,record]),
+    ...Object.entries(entries).map(([id,count])=>['base:'+id,count]),
+    ...examIds.map(id=>['processed:'+id,true])
+  ];
+}
+
+function recordStudyChange(key,raw,previous){
+  if(!studySync.rows) return;
+  if(key===practiceKey){
+    studySync.edit(Object.entries(JSON.parse(raw)??{}).map(([id,result])=>['practice:'+id,result]));
+  } else if(key===favoriteKey){
+    const next=new Set(JSON.parse(raw)??[]);
+    studySync.edit([...new Set([...(previous??[]),...next])].map(id=>['favorite:'+id,next.has(id)]));
+  } else if(key===examDraftKey||key.startsWith('mechanics-practice-draft:')){
+    studySync.edit([['draft:'+key,JSON.parse(raw)]]);
+  } else if(key.startsWith(examRecordPrefix)){
+    studySync.edit([['exam:'+key.slice(examRecordPrefix.length),JSON.parse(raw)]]);
+  }
+}
+
+function syncedNotebook(rows){
+  const entries={};
+  const events=[];
+  const examIds=[];
+  for(const [key,row] of Object.entries(rows)){
+    const [kind,id]=key.split(':');
+    const value=row[2];
+    if(kind==='base'&&questionsById.has(id)) entries[id]=value;
+    if(kind==='attempt') events.push(row);
+    if(kind==='exam'&&value?.picks){
+      examIds.push(id);
+      if(!rows['processed:'+id]) events.push(row);
+    }
+  }
+  events.sort((a,b)=>a[0]-b[0]||(a[1]<b[1]?-1:a[1]>b[1]?1:0));
+  for(const [,,value] of events){
+    if(Array.isArray(value)){
+      updateMistake(entries,...value);
+    } else {
+      for(const [id,pick] of Object.entries(value.picks)){
+        updateMistake(entries,id,pick===(value.answerKeys?.[id]??questionsById.get(id)?.answer));
+      }
+    }
+  }
+  return {entries,examIds};
+}
+
+function applyStudyRows(rows){
+  const results={};
+  const favorites=[];
+  const stored=(key,value)=>writeStorage(key,value===null?null:JSON.stringify(value),false);
+  for(const [key,row] of Object.entries(rows)){
+    const split=key.indexOf(':');
+    const kind=key.slice(0,split), id=key.slice(split+1);
+    const value=row[2];
+    if(kind==='practice'&&questionsById.has(id)) results[id]=value;
+    if(kind==='favorite'&&value&&questionsById.has(id)) favorites.push([id,row[0]]);
+    if(kind==='exam'&&value?.id===id&&value?.summary) stored(examRecordKey(id),value);
+    if(kind==='draft'&&(id===examDraftKey||/^mechanics-practice-draft:(?:[0-9]|1[0-2])$/.test(id))) stored(id,value);
+  }
+  favorites.sort((a,b)=>a[1]-b[1]);
+  stored(practiceKey,results);
+  stored(favoriteKey,favorites.map(([id])=>id));
+  if(['home','history','setup','mistakes'].includes(page)){
+    render();
+  } else if(page==='session'&&['practice','exam'].includes(session.mode)&&!dialog.open&&!figureDialog.open){
+    const completed=session.mode==='exam'&&readJson(examRecordKey(session.id));
+    const draft=session.mode==='exam'?savedExam():savedPractice(session.chapter);
+    if(completed){
+      session=restoreSession(completed);
+      go('results');
+    } else if(draft?.id===session.id&&JSON.stringify(draft)!==JSON.stringify(sessionSnapshot(session))){
+      session=restoreSession(draft);
+      render();
+    }
+  }
 }
 
 function savedPractice(chapter){
@@ -564,11 +653,85 @@ function renderFavorites(){
     ${questions.length?`<ul class="mistake-list">${questions.map(q=>`<li><div><p class="muted">${subjectName(q.chapter)} · ${chapterName(q.chapter)}</p><div class="mistake-stem">${languageText(q.stem)}</div></div>${button(ui('练习此题','Practice question'),'practice-favorite','secondary',`data-id="${safe(q.id)}"`)}</li>`).join('')}</ul>`:`<p class="muted">${ui('做题时按 S 或点击「收藏」保存题目。','Press S or select Save question while viewing a question.')}</p>`}</section>`;
 }
 
+function syncStatusText(status){
+  const messages={
+    idle:['当前记录保存在此浏览器。','Study records are saved in this browser.'],
+    waiting:['等待同步…','Waiting to sync…'],
+    working:['正在同步…','Syncing…'],
+    ok:['已同步 · '+dateText(studySync.last||Date.now()),'Synced · '+dateText(studySync.last||Date.now())],
+    address:['请输入完整的 HTTPS 同步服务网址。','Enter the full HTTPS sync server address.'],
+    code:['同步码格式有误，请从另一台设备重新复制。','Copy the full pairing code from the other device.'],
+    data:['同步记录暂时无法读取。','The synced records could not be read.'],
+    network:['暂时连不上同步服务。记录仍保存在此设备，恢复连接后会重试。','The sync server is unreachable. Your records stay on this device and sync will retry.'],
+    limit:['同步记录超过服务器的容量上限。','The sync records exceed the server size limit.'],
+    server:['同步服务暂时不可用，请稍后重试。','The sync server is unavailable. Try again later.'],
+    missing:['找不到这个同步码的记录，请在原设备检查同步状态。','No records were found for this code. Check sync on the first device.'],
+    retry:['两台设备正在同时更新，稍后会重试。','Both devices are updating. Sync will retry.'],
+    browser:['请使用新版浏览器并在 HTTPS 网页上同步。','Use a recent browser on an HTTPS page to sync.'],
+    error:['同步失败，请稍后重试。','Sync failed. Try again later.']
+  };
+  return ui(...(messages[status]??messages.error));
+}
+
+function renderSyncPanel(){
+  const connected=Boolean(studySync.code);
+  const endpoint=document.querySelector('meta[name="study-sync-endpoint"]')?.content??'';
+  const available=location.protocol!=='file:'&&globalThis.isSecureContext;
+  let controls;
+  if(!available){
+    controls=`<p class="muted">${ui('在浏览器打开正式网站后可设置跨设备同步。','Open the hosted website in your browser to set up device sync.')}</p>`;
+  } else if(connected){
+    controls=`<div class="actions">
+      ${button(ui('立即同步','Sync now'),'sync-now','primary')}
+      ${button(showPairingCode?ui('隐藏同步码','Hide pairing code'):ui('连接另一台设备','Pair another device'),'sync-code','secondary')}
+      ${button(ui('断开此设备','Disconnect device'),'sync-disconnect','secondary')}
+    </div>
+    ${showPairingCode?`<label class="sync-code-field">${ui('同步码','Pairing code')}
+      <textarea id="pairingCode" rows="3" readonly spellcheck="false">${safe(studySync.code)}</textarea>
+      <span class="muted">${ui('复制到另一台设备的「学习记录 → 输入同步码」。持有同步码的设备可以读取和更新记录，请仅与自己的设备分享。','Paste this into Study records → Enter pairing code on the other device. The code grants access to read and update your records. Keep it private.')}</span>
+      </label>${button(ui('复制同步码','Copy pairing code'),'sync-copy','secondary')}`:''}`;
+  } else {
+    controls=`<div class="sync-forms">
+      <form class="sync-form" data-operation="create">
+        <label${endpoint?' hidden':''}>${ui('同步服务网址','Sync server address')}
+          <input name="connection" type="${endpoint?'hidden':'url'}" value="${safe(endpoint)}" placeholder="https://…workers.dev" autocomplete="off" required>
+        </label>
+        <button type="submit" class="btn primary">${ui('开启同步','Enable sync')}</button>
+      </form>
+      <form class="sync-form" data-operation="join">
+        <label>${ui('输入同步码','Enter pairing code')}
+          <input name="connection" type="text" placeholder="EM1-…" autocomplete="off" spellcheck="false" required>
+        </label>
+        <button type="submit" class="btn secondary">${ui('连接此设备','Connect this device')}</button>
+      </form>
+    </div>`;
+  }
+  return `<section id="syncPanel" class="panel sync-panel" data-connected="${connected}"><h2>${ui('跨设备同步','Device sync')}</h2>
+    <p class="muted">${ui('同步章节进度、未完成的练习和考试、已交试卷、错题本与收藏。','Sync chapter progress, unfinished practice and exams, submitted exams, mistakes and saved questions.')}</p>
+    ${controls}<p id="syncStatus" class="sync-status" role="status">${safe(syncStatusText(studySync.status))}</p></section>`;
+}
+
+function replaceSyncPanel(){
+  const panel=app.querySelector('#syncPanel');
+  if(panel) panel.outerHTML=renderSyncPanel();
+}
+
+function updateSyncStatus(status){
+  let panel=app.querySelector('#syncPanel');
+  if(!panel) return;
+  if(panel.dataset.connected!==String(Boolean(studySync.code))){
+    replaceSyncPanel();
+    panel=app.querySelector('#syncPanel');
+  }
+  panel.querySelector('#syncStatus').textContent=syncStatusText(status);
+  panel.querySelectorAll('button').forEach(item=>{item.disabled=status==='working';});
+}
+
 function renderHistory(){
   const practiced=practiceResults();
   const exams=examRecords();
-  return heading(ui('学习记录','Study records'),ui('进度和考试记录保存在当前浏览器。练习正确率按每题最近一次作答统计。','Progress and exam history are saved in this browser. Practice accuracy uses the most recent checked answer to each question.'))+
-    examDraftCard()+`<section class="panel history-section"><h2>${ui('考试记录','Exam history')}</h2>
+  return heading(ui('学习记录','Study records'),ui('练习正确率按每题最近一次作答统计。','Practice accuracy uses the most recent checked answer to each question.'))+
+    renderSyncPanel()+examDraftCard()+`<section class="panel history-section"><h2>${ui('考试记录','Exam history')}</h2>
     ${exams.length?`<ul class="exam-history">${exams.map(record=>{
       const subjectsUsed=subjects.filter(({chapters})=>record.scope?.some(chapter=>chapters.includes(chapter))).map(subject=>label(subject.name));
       return `<li><div class="history-details"><b>${dateText(record.submittedAt)}</b>${subjectsUsed.length?`<p class="muted">${subjectsUsed.join(' · ')}</p>`:''}<p class="muted">${scoreText(record.summary)}</p></div><strong class="history-score">${record.summary.correct} / ${record.summary.total} ${ui('分','points')}</strong>${button(ui('回看试卷','Review exam'),'review-exam','secondary',`data-id="${safe(record.id)}"`)}</li>`;
@@ -622,6 +785,33 @@ document.addEventListener('click',event=>{
   const target=event.target.closest('button[data-action]');
   if(!target) return;
   const {action,chapter,index,key}=target.dataset;
+  if(action==='sync-now'){
+    studySync.refresh();
+    return;
+  }
+  if(action==='sync-code'){
+    showPairingCode=!showPairingCode;
+    replaceSyncPanel();
+    if(showPairingCode) app.querySelector('#pairingCode').select();
+    else app.querySelector('[data-action="sync-code"]').focus();
+    return;
+  }
+  if(action==='sync-copy'){
+    const field=app.querySelector('#pairingCode');
+    const notice=app.querySelector('#syncStatus');
+    field.select();
+    navigator.clipboard?.writeText(field.value).then(
+      ()=>{notice.textContent=ui('同步码已复制。','Pairing code copied.');},
+      ()=>{notice.textContent=ui('同步码已选中，可以手动复制。','The code is selected and ready to copy.');}
+    );
+    return;
+  }
+  if(action==='sync-disconnect'){
+    showPairingCode=false;
+    studySync.disconnect();
+    replaceSyncPanel();
+    return;
+  }
   if(action==='language'){
     const openItems=[...app.querySelectorAll('.archive details[open]')].map(details=>details.dataset.id);
     mode=target.dataset.mode;
@@ -695,9 +885,13 @@ document.addEventListener('click',event=>{
   } else if(action==='check'){
     session.checked.add(q.id);
     const correct=session.picks[q.id]===q.answer;
-    const notebook=mistakeNotebook();
-    updateMistake(notebook.entries,q.id,correct);
-    writeJson(mistakeKey,notebook);
+    if(studySync?.rows){
+      studySync.edit([['attempt:'+mechanicsSync.random(12),[q.id,correct]]]);
+    } else {
+      const notebook=mistakeNotebook();
+      updateMistake(notebook.entries,q.id,correct);
+      writeJson(mistakeKey,notebook);
+    }
     const practiceHistory=readJson(practiceKey)??{};
     practiceHistory[q.id]=correct;
     writeJson(practiceKey,practiceHistory);
@@ -774,6 +968,11 @@ app.addEventListener('input',event=>{
   updateCounts();
 });
 app.addEventListener('submit',event=>{
+  if(event.target.classList.contains('sync-form')){
+    event.preventDefault();
+    studySync.connect(event.target.dataset.operation,new FormData(event.target).get('connection'));
+    return;
+  }
   if(event.target.id!=='examForm') return;
   event.preventDefault();
   if(!updateCounts()) return;
@@ -785,7 +984,15 @@ app.addEventListener('submit',event=>{
 dialog.addEventListener('close',()=>{
   if(dialog.returnValue==='submit'&&page==='session'&&session.mode==='exam') submitExam();
 });
-window.addEventListener('storage',()=>{
+window.addEventListener('storage',event=>{
+  if(event.key?.startsWith('mechanics-sync-')) return;
   if(['home','history','setup','mistakes'].includes(page)) render();
+});
+studySync=mechanicsSync.create({
+  read:readJson,
+  write:(key,value)=>writeStorage(key,value===null?null:JSON.stringify(value),false),
+  seed:legacyStudyRows,
+  apply:applyStudyRows,
+  onStatus:updateSyncStatus
 });
 render();

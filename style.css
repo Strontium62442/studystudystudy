@@ -117,3 +117,14 @@ html[lang=en] .hero-copy{max-width:61%}
   .question-meta{flex-wrap:wrap}
   .shortcut-help{gap:2px 9px}
 }
+
+.sync-forms{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,235px),1fr));gap:18px;margin-top:14px}
+.sync-form,.sync-code-field{display:grid;align-content:end;justify-items:start;gap:8px;min-width:0}
+.sync-form label,.sync-code-field{display:grid;gap:5px;width:100%;font-size:14px;font-weight:700}
+.sync-form label[hidden]{display:none}
+.sync-form input,.sync-code-field textarea{width:100%;border:1px solid #cbd8e9;border-radius:8px;padding:8px 10px;color:#192c4a;background:#fff;font:inherit}
+.sync-code-field{margin-top:12px}
+.sync-code-field textarea{resize:vertical;min-height:55px}
+.sync-code-field .muted{font-weight:400}
+.sync-status{margin-top:12px;color:var(--muted);font-size:13px}
+.sync-code-field + button{margin-top:8px}
