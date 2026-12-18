@@ -47,7 +47,8 @@ const navItems=[
   ['setup','▣',['模拟考试','Mock exam']],
   ['archive','▥',['原题资料','Question archive']],
   ['history','◷',['学习记录','Study records']],
-  ['mistakes','↻',['错题本','Mistake notebook']]
+  ['mistakes','↻',['错题本','Mistake notebook']],
+  ['sync','☁',['云端同步','Cloud sync']]
 ];
 const app=document.querySelector('#app');
 const dialog=document.querySelector('#submitDialog');
@@ -64,7 +65,8 @@ const practiceDraftKey=(chapter)=>'mechanics-practice-draft:'+chapter;
 const examDraftKey='mechanics-exam-draft';
 const examRecordPrefix='mechanics-exam-record:';
 const examRecordKey=(id)=>examRecordPrefix+id;
-let studySync, showPairingCode=false;
+const syncEndpoint=document.querySelector('meta[name="study-sync-endpoint"]')?.content??'';
+let studySync, syncOpen=false;
 
 function readStorage(key){
   if(tempStorage.has(key)) return tempStorage.get(key);
@@ -152,12 +154,13 @@ function render(){
   const crumb=page==='results'?ui('考试成绩','Exam results'):label(navItems.find(([id])=>id===active)[2]);
   document.querySelector('#crumb').innerHTML=`${ui('学习空间','Study space')}　/　<b>${crumb}</b>`;
   document.querySelectorAll('[data-action="language"]').forEach(item=>item.setAttribute('aria-pressed',String(item.dataset.mode===mode)));
-  const views={home:renderHome,setup:renderSetup,session:renderSession,results:renderResults,archive:renderArchive,history:renderHistory,mistakes:renderMistakes};
+  const views={home:renderHome,setup:renderSetup,session:renderSession,results:renderResults,archive:renderArchive,history:renderHistory,mistakes:renderMistakes,sync:renderSyncPage};
   const view=views[page]();
   const notice=storageIssue?`<p class="storage-notice" role="status">${ui('当前浏览器无法保存部分记录，请勿关闭页面。','Some records could not be saved by this browser. Keep this page open to retain them.')}</p>`:'';
   app.innerHTML=notice+view;
   if(page==='home') drawHero();
   if(page==='setup') updateCounts();
+  if(page==='sync') updateSyncTicket();
 }
 function drawHero(){
   const canvas=document.querySelector('canvas');
@@ -655,83 +658,100 @@ function renderFavorites(){
 
 function syncStatusText(status){
   const messages={
-    idle:['当前记录保存在此浏览器。','Study records are saved in this browser.'],
-    waiting:['等待同步…','Waiting to sync…'],
-    working:['正在同步…','Syncing…'],
-    ok:['已同步 · '+dateText(studySync.last||Date.now()),'Synced · '+dateText(studySync.last||Date.now())],
-    address:['请输入完整的 HTTPS 同步服务网址。','Enter the full HTTPS sync server address.'],
-    code:['同步码格式有误，请从另一台设备重新复制。','Copy the full pairing code from the other device.'],
-    data:['同步记录暂时无法读取。','The synced records could not be read.'],
-    network:['暂时连不上同步服务。记录仍保存在此设备，恢复连接后会重试。','The sync server is unreachable. Your records stay on this device and sync will retry.'],
-    limit:['同步记录超过服务器的容量上限。','The sync records exceed the server size limit.'],
-    server:['同步服务暂时不可用，请稍后重试。','The sync server is unavailable. Try again later.'],
-    missing:['找不到这个同步码的记录，请在原设备检查同步状态。','No records were found for this code. Check sync on the first device.'],
-    retry:['两台设备正在同时更新，稍后会重试。','Both devices are updating. Sync will retry.'],
-    browser:['请使用新版浏览器并在 HTTPS 网页上同步。','Use a recent browser on an HTTPS page to sync.'],
-    error:['同步失败，请稍后重试。','Sync failed. Try again later.']
+    idle:['',''],
+    working:['正在传输…','Transferring…'],
+    sent:['请在另一台设备的「云端同步」中输入下方同步码。','Enter this code on the other device’s Cloud sync page.'],
+    received:['接收成功，学习记录已合并。','Received and merged your study records.'],
+    expired:['同步码已到期，可以重新生成。','The code expired. You can generate another one.'],
+    address:['请在「同步服务设置」中填写完整的 HTTPS 网址。','Enter the complete HTTPS URL in Sync service settings.'],
+    code:['请输入 6 位数字同步码。','Enter a six-digit sync code.'],
+    data:['同步记录无法读取，请在发送设备重新生成同步码。','The records could not be read. Generate a new code on the sending device.'],
+    network:['暂时连不上同步服务，请检查网络或同步服务网址。','Could not reach the sync service. Check your connection and the service URL.'],
+    limit:['学习记录超过单次传输大小上限。','The records exceed the size limit for one transfer.'],
+    server:['同步服务暂时不可用，请确认 Worker 已更新且数据库已绑定。','Sync service is unavailable. Check the Worker update and database binding.'],
+    missing:['同步码已过期、使用过或输入有误，请重新生成。','This code has expired, been used, or was entered incorrectly. Generate a new code.'],
+    rate:['操作过于频繁，请稍后再试。','Too many attempts. Try again in a moment.'],
+    upgrade:['同步服务需要更新到支持 6 位码的版本。','Update the sync service to support six-digit codes.'],
+    browser:['请使用新版浏览器打开 HTTPS 版题库。','Open the HTTPS site in a recent browser.'],
+    error:['传输失败，请稍后再试。','The transfer failed. Try again later.']
   };
   return ui(...(messages[status]??messages.error));
 }
 
-function renderSyncPanel(){
-  const connected=Boolean(studySync.code);
-  const endpoint=document.querySelector('meta[name="study-sync-endpoint"]')?.content??'';
+function renderSyncPage(){
   const available=location.protocol!=='file:'&&globalThis.isSecureContext;
-  let controls;
-  if(!available){
-    controls=`<p class="muted">${ui('在浏览器打开正式网站后可设置跨设备同步。','Open the hosted website in your browser to set up device sync.')}</p>`;
-  } else if(connected){
-    controls=`<div class="actions">
-      ${button(ui('立即同步','Sync now'),'sync-now','primary')}
-      ${button(showPairingCode?ui('隐藏同步码','Hide pairing code'):ui('连接另一台设备','Pair another device'),'sync-code','secondary')}
-      ${button(ui('断开此设备','Disconnect device'),'sync-disconnect','secondary')}
-    </div>
-    ${showPairingCode?`<label class="sync-code-field">${ui('同步码','Pairing code')}
-      <textarea id="pairingCode" rows="3" readonly spellcheck="false">${safe(studySync.code)}</textarea>
-      <span class="muted">${ui('复制到另一台设备的「学习记录 → 输入同步码」。持有同步码的设备可以读取和更新记录，请仅与自己的设备分享。','Paste this into Study records → Enter pairing code on the other device. The code grants access to read and update your records. Keep it private.')}</span>
-      </label>${button(ui('复制同步码','Copy pairing code'),'sync-copy','secondary')}`:''}`;
-  } else {
-    controls=`<div class="sync-forms">
-      <form class="sync-form" data-operation="create">
-        <label${endpoint?' hidden':''}>${ui('同步服务网址','Sync server address')}
-          <input name="connection" type="${endpoint?'hidden':'url'}" value="${safe(endpoint)}" placeholder="https://…workers.dev" autocomplete="off" required>
-        </label>
-        <button type="submit" class="btn primary">${ui('开启同步','Enable sync')}</button>
-      </form>
-      <form class="sync-form" data-operation="join">
-        <label>${ui('输入同步码','Enter pairing code')}
-          <input name="connection" type="text" placeholder="EM1-…" autocomplete="off" spellcheck="false" required>
-        </label>
-        <button type="submit" class="btn secondary">${ui('连接此设备','Connect this device')}</button>
-      </form>
-    </div>`;
-  }
-  return `<section id="syncPanel" class="panel sync-panel" data-connected="${connected}"><h2>${ui('跨设备同步','Device sync')}</h2>
-    <p class="muted">${ui('同步章节进度、未完成的练习和考试、已交试卷、错题本与收藏。','Sync chapter progress, unfinished practice and exams, submitted exams, mistakes and saved questions.')}</p>
-    ${controls}<p id="syncStatus" class="sync-status" role="status">${safe(syncStatusText(studySync.status))}</p></section>`;
+  const settings=syncEndpoint?'':`<details class="sync-settings" ${studySync.endpoint?'':'open'}>
+    <summary>${ui('同步服务设置','Sync service settings')}</summary>
+    <label for="syncEndpoint">${ui('Worker 的 HTTPS 网址','Worker HTTPS URL')}</label>
+    <input type="url" id="syncEndpoint" value="${safe(studySync.endpoint)}" placeholder="https://…workers.dev" spellcheck="false" autocomplete="off">
+  </details>`;
+  return heading(ui('云端同步','Cloud sync'),ui('在手机、平板和电脑之间传输学习记录。','Transfer study records between your phone, tablet and computer.'))+
+    `<section id="syncPanel" class="panel sync-panel">
+      <div class="sync-banner">
+        <div>
+          <div class="sync-title"><h2>${ui('跨设备云端同步','Cross-device cloud sync')}</h2>
+            <span class="sync-badge">${ui('60 秒 · 单次领取','60 seconds · single use')}</span>
+          </div>
+          <p>${ui('用 6 位随机码传输练习进度、考试记录、错题和收藏。领取后立即删除云端临时副本，未领取的码在 60 秒后失效。','Transfer practice progress, exam history, mistakes and favorites with a random six-digit code. The cloud copy is removed on pickup. Unused codes expire after 60 seconds.')}</p>
+        </div>
+        ${available?button(syncOpen?ui('收起传输面板','Close transfer panel'):ui('打开云端同步','Open cloud sync'),'sync-toggle','primary',`aria-expanded="${syncOpen}" aria-controls="syncControls"`):''}
+      </div>
+      ${available?`<div id="syncControls" class="sync-controls" ${syncOpen?'':'hidden'}>
+        <div class="sync-forms">
+          <form class="sync-form" data-operation="send">
+            <h3>${ui('从此设备发送','Send from this device')}</h3>
+            <p class="muted">${ui('生成同步码后，在另一台设备上输入。','Generate a code and enter it on the other device.')}</p>
+            <button type="submit" class="btn primary" id="syncSend">${ui('生成 6 位同步码','Generate six-digit code')}</button>
+            <div id="syncTicket" class="sync-ticket" hidden>
+              <label for="syncCode">${ui('本次同步码','Your sync code')}</label>
+              <input id="syncCode" type="text" readonly aria-describedby="syncCountdown">
+              <p id="syncCountdown" class="muted"></p>
+              ${button(ui('复制同步码','Copy code'),'sync-copy','secondary')}
+            </div>
+          </form>
+          <form class="sync-form" data-operation="receive">
+            <h3>${ui('接收到此设备','Receive on this device')}</h3>
+            <label for="syncReceiveCode">${ui('输入另一台设备上的 6 位码','Enter the code from the other device')}</label>
+            <input id="syncReceiveCode" name="code" type="text" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" autocomplete="off" required>
+            <button type="submit" class="btn secondary" id="syncReceive">${ui('接收并合并进度','Receive and merge records')}</button>
+          </form>
+        </div>
+        ${settings}
+        <p id="syncStatus" class="sync-status" role="status">${safe(syncStatusText(studySync.status))}</p>
+      </div>`:`<p class="muted">${syncStatusText('browser')}</p>`}
+    </section>`;
 }
 
-function replaceSyncPanel(){
-  const panel=app.querySelector('#syncPanel');
-  if(panel) panel.outerHTML=renderSyncPanel();
+function updateSyncTicket(){
+  const ticket=app.querySelector('#syncTicket');
+  if(!ticket) return;
+  const sent=studySync.sent;
+  const seconds=sent?Math.max(0,Math.ceil((sent.expires-Date.now())/1000)):0;
+  app.querySelector('#syncSend').disabled=seconds>0||studySync.status==='working';
+  app.querySelector('#syncReceive').disabled=studySync.status==='working';
+  ticket.hidden=seconds===0;
+  if(seconds){
+    const code=app.querySelector('#syncCode');
+    if(code.value!==sent.code) code.value=sent.code;
+    app.querySelector('#syncCountdown').textContent=ui(seconds+' 秒后失效','Expires in '+seconds+' s');
+  } else if(studySync.status==='sent'){
+    app.querySelector('#syncStatus').textContent=syncStatusText('expired');
+  }
 }
 
 function updateSyncStatus(status){
-  let panel=app.querySelector('#syncPanel');
-  if(!panel) return;
-  if(panel.dataset.connected!==String(Boolean(studySync.code))){
-    replaceSyncPanel();
-    panel=app.querySelector('#syncPanel');
-  }
-  panel.querySelector('#syncStatus').textContent=syncStatusText(status);
-  panel.querySelectorAll('button').forEach(item=>{item.disabled=status==='working';});
+  const notice=app.querySelector('#syncStatus');
+  if(!notice) return;
+  notice.textContent=syncStatusText(status);
+  if(status==='received') app.querySelector('#syncReceiveCode').value='';
+  updateSyncTicket();
 }
 
 function renderHistory(){
   const practiced=practiceResults();
   const exams=examRecords();
   return heading(ui('学习记录','Study records'),ui('练习正确率按每题最近一次作答统计。','Practice accuracy uses the most recent checked answer to each question.'))+
-    renderSyncPanel()+examDraftCard()+`<section class="panel history-section"><h2>${ui('考试记录','Exam history')}</h2>
+    examDraftCard()+`<section class="panel history-section"><h2>${ui('考试记录','Exam history')}</h2>
     ${exams.length?`<ul class="exam-history">${exams.map(record=>{
       const subjectsUsed=subjects.filter(({chapters})=>record.scope?.some(chapter=>chapters.includes(chapter))).map(subject=>label(subject.name));
       return `<li><div class="history-details"><b>${dateText(record.submittedAt)}</b>${subjectsUsed.length?`<p class="muted">${subjectsUsed.join(' · ')}</p>`:''}<p class="muted">${scoreText(record.summary)}</p></div><strong class="history-score">${record.summary.correct} / ${record.summary.total} ${ui('分','points')}</strong>${button(ui('回看试卷','Review exam'),'review-exam','secondary',`data-id="${safe(record.id)}"`)}</li>`;
@@ -785,31 +805,24 @@ document.addEventListener('click',event=>{
   const target=event.target.closest('button[data-action]');
   if(!target) return;
   const {action,chapter,index,key}=target.dataset;
-  if(action==='sync-now'){
-    studySync.refresh();
-    return;
-  }
-  if(action==='sync-code'){
-    showPairingCode=!showPairingCode;
-    replaceSyncPanel();
-    if(showPairingCode) app.querySelector('#pairingCode').select();
-    else app.querySelector('[data-action="sync-code"]').focus();
+  if(action==='sync-toggle'){
+    syncOpen=!syncOpen;
+    target.setAttribute('aria-expanded',String(syncOpen));
+    target.textContent=syncOpen?ui('收起传输面板','Close transfer panel'):ui('打开云端同步','Open cloud sync');
+    app.querySelector('#syncControls').hidden=!syncOpen;
     return;
   }
   if(action==='sync-copy'){
-    const field=app.querySelector('#pairingCode');
+    const field=app.querySelector('#syncCode');
     const notice=app.querySelector('#syncStatus');
+    if(studySync.sent?.expires<=Date.now()) return;
     field.select();
-    navigator.clipboard?.writeText(field.value).then(
-      ()=>{notice.textContent=ui('同步码已复制。','Pairing code copied.');},
-      ()=>{notice.textContent=ui('同步码已选中，可以手动复制。','The code is selected and ready to copy.');}
-    );
-    return;
-  }
-  if(action==='sync-disconnect'){
-    showPairingCode=false;
-    studySync.disconnect();
-    replaceSyncPanel();
+    if(navigator.clipboard){
+      navigator.clipboard.writeText(field.value).then(
+        ()=>{notice.textContent=ui('同步码已复制。','Sync code copied.');},
+        ()=>{notice.textContent=ui('同步码已选中，可以手动复制。','The code is selected and ready to copy.');}
+      );
+    }
     return;
   }
   if(action==='language'){
@@ -970,7 +983,8 @@ app.addEventListener('input',event=>{
 app.addEventListener('submit',event=>{
   if(event.target.classList.contains('sync-form')){
     event.preventDefault();
-    studySync.connect(event.target.dataset.operation,new FormData(event.target).get('connection'));
+    studySync.transfer(event.target.dataset.operation,app.querySelector('#syncEndpoint')?.value,
+      new FormData(event.target).get('code')??'');
     return;
   }
   if(event.target.id!=='examForm') return;
@@ -993,6 +1007,8 @@ studySync=mechanicsSync.create({
   write:(key,value)=>writeStorage(key,value===null?null:JSON.stringify(value),false),
   seed:legacyStudyRows,
   apply:applyStudyRows,
-  onStatus:updateSyncStatus
+  onStatus:updateSyncStatus,
+  configuredEndpoint:syncEndpoint
 });
+setInterval(()=>{if(page==='sync') updateSyncTicket();},250);
 render();

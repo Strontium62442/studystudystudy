@@ -2,14 +2,11 @@
 
 const mechanicsSync = (() => {
   const dataKey = 'mechanics-sync-data-v1';
-  const linkKey = 'mechanics-sync-link-v1';
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
+  const endpointKey = 'mechanics-transfer-endpoint';
   const encode = bytes => btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(''))
     .replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
   const decode = value => Uint8Array.from(atob(value.replaceAll('-', '+').replaceAll('_', '/')), c => c.charCodeAt(0));
   const random = size => encode(crypto.getRandomValues(new Uint8Array(size)));
-  const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
   const fail = code => new Error(code);
 
   function endpoint(value) {
@@ -21,65 +18,77 @@ const mechanicsSync = (() => {
     return url.origin;
   }
 
-  function pairingCode(link) {
-    return 'EM1-' + encode(encoder.encode(JSON.stringify([link.url, link.secret])));
+  async function pack(rows) {
+    const stream = new Blob([JSON.stringify(rows)]).stream().pipeThrough(new CompressionStream('gzip'));
+    return encode(new Uint8Array(await new Response(stream).arrayBuffer()));
   }
 
-  function readPairingCode(value) {
+  async function unpack(payload) {
     try {
-      const match = /^EM1-([A-Za-z0-9_-]{12,1000})$/.exec(value.trim());
-      const [url, secret] = JSON.parse(decoder.decode(decode(match[1])));
-      if (!tokenPattern.test(secret)) throw fail('code');
-      return {url: endpoint(url), secret};
-    } catch { throw fail('code'); }
-  }
-
-  async function credentials(link) {
-    const digest = label => crypto.subtle.digest('SHA-256', encoder.encode(label + ':' + link.secret));
-    const token = encode(new Uint8Array(await digest('mechanics-auth-v1')));
-    const key = await crypto.subtle.importKey('raw', await digest('mechanics-encryption-v1'), 'AES-GCM', false, ['encrypt', 'decrypt']);
-    return {url: link.url + '/v1/study', token, key};
-  }
-
-  async function streamBytes(bytes, stream) {
-    return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer());
-  }
-
-  async function encrypt(rows, key) {
-    const bytes = encoder.encode(JSON.stringify(rows));
-    const packed = await streamBytes(bytes, new CompressionStream('gzip'));
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const cipher = new Uint8Array(await crypto.subtle.encrypt({name: 'AES-GCM', iv}, key, packed));
-    return encode(iv) + '.' + encode(cipher);
-  }
-
-  async function decrypt(payload, key) {
-    try {
-      const [nonce, cipher] = payload.split('.');
-      const packed = await crypto.subtle.decrypt({name: 'AES-GCM', iv: decode(nonce)}, key, decode(cipher));
-      const bytes = await streamBytes(packed, new DecompressionStream('gzip'));
-      const rows = JSON.parse(decoder.decode(bytes));
+      const stream = new Blob([decode(payload)]).stream().pipeThrough(new DecompressionStream('gzip'));
+      const reader = stream.getReader();
+      const decoder = new TextDecoder();
+      let size = 0, json = '';
+      for (;;) {
+        const {done,value} = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > 5 * 1024 * 1024) {
+          await reader.cancel();
+          throw fail('data');
+        }
+        json += decoder.decode(value,{stream:true});
+      }
+      const rows = JSON.parse(json + decoder.decode());
       if (!rows || Array.isArray(rows) || typeof rows !== 'object'
-        || Object.values(rows).some(row => !Array.isArray(row) || row.length !== 3
-          || !Number.isSafeInteger(row[0]) || typeof row[1] !== 'string')) throw fail('data');
+        || Object.entries(rows).some(([key,row])=>!validRow(key,row))) throw fail('data');
       return rows;
     } catch { throw fail('data'); }
   }
 
-  async function request(remote, method, body) {
+  function validRow(key, row) {
+    if (!Array.isArray(row) || row.length !== 3 || !Number.isSafeInteger(row[0])
+      || row[0] < 0 || !/^[A-Za-z0-9_-]{16}$/.test(row[1])) return false;
+    const value = row[2];
+    if (/^draft:mechanics-(exam-draft|practice-draft:(?:[0-9]|1[0-2]))$/.test(key)) {
+      if (value === null) return true;
+      return validSession(value);
+    }
+    if (/^exam:[0-9-]+$/.test(key)) {
+      return validSession(value) && key === 'exam:' + value.id && value.mode === 'exam'
+        && Number.isSafeInteger(value.submittedAt) && value.submittedAt > 0 && value.submittedAt < 8.64e15
+        && ['total','correct','incorrect','unanswered'].every(field=>Number.isSafeInteger(value.summary?.[field])
+          && value.summary[field]>=0);
+    }
+    const match = /^(practice|favorite|processed|base|attempt):[A-Za-z0-9_-]+$/.exec(key);
+    if (!match) return false;
+    if (match[1] === 'base') return Number.isInteger(value) && value >= 0 && value < 3;
+    if (match[1] === 'attempt') return Array.isArray(value) && value.length === 2
+      && typeof value[0] === 'string' && typeof value[1] === 'boolean';
+    return typeof value === 'boolean';
+  }
+
+  function validSession(value) {
+    return value && typeof value.id === 'string' && ['practice','exam'].includes(value.mode)
+      && (value.mode === 'exam' || Number.isInteger(value.chapter) && value.chapter >= 0 && value.chapter < 13)
+      && Array.isArray(value.questionIds) && value.questionIds.length > 0 && Array.isArray(value.checked)
+      && value.picks && typeof value.picks === 'object' && !Array.isArray(value.picks)
+      && (!value.scope || Array.isArray(value.scope)) && value.orders && typeof value.orders === 'object'
+      && Object.values(value.orders).every(Array.isArray);
+  }
+
+  async function request(server, operation, body) {
     let response;
     try {
-      response = await fetch(remote.url, {
-        method,
-        headers: {Authorization: 'Bearer ' + remote.token, ...(body && {'Content-Type': 'application/json'})},
-        body: body && JSON.stringify(body),
-        cache: 'no-store',
-        redirect: 'error',
-        signal: AbortSignal.timeout(12000)
+      response = await fetch(server + '/v2/transfer/' + operation, {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body),
+        cache:'no-store', redirect:'error', signal:AbortSignal.timeout(12000)
       });
     } catch { throw fail('network'); }
-    if (response.status === 409) return null;
+    if (response.status === 404) throw fail('upgrade');
+    if (response.status === 410) throw fail('missing');
     if (response.status === 413) throw fail('limit');
+    if (response.status === 429) throw fail('rate');
     if (!response.ok) throw fail('server');
     try { return await response.json(); } catch { throw fail('server'); }
   }
@@ -88,18 +97,15 @@ const mechanicsSync = (() => {
     return a[0] > b[0] || (a[0] === b[0] && a[1] > b[1]);
   }
 
-  function create({read, write, seed, apply, onStatus}) {
-    let link = read(linkKey);
-    let busy = false;
-    let timer;
-    let pending = false;
-    let last = link?.last ?? 0;
-    let status = link ? 'waiting' : 'idle';
+  function create({read, write, seed, apply, onStatus, configuredEndpoint}) {
     let remembered = read(dataKey);
+    let server = configuredEndpoint || read(endpointKey) || read('mechanics-sync-link-v1')?.url || '';
+    let sent = null;
+    let status = 'idle';
 
     function report(next) {
       status = next;
-      onStatus(next, last);
+      onStatus(next);
     }
 
     function current() {
@@ -115,7 +121,7 @@ const mechanicsSync = (() => {
       if (current()) return;
       const actor = random(12);
       const rows = Object.fromEntries(seed().map(([key, value]) => [key, [0, actor, value]]));
-      save({actor, clock: 0, rows});
+      save({actor, clock:0, rows});
     }
 
     function edit(changes) {
@@ -128,123 +134,61 @@ const mechanicsSync = (() => {
         data.rows[key] = [data.clock, data.actor, value];
         changed = true;
       }
-      if (changed) {
-        save(data);
-        queue();
-      }
+      if (changed) save(data);
     }
 
     function merge(remoteRows) {
       const data = current();
       let changed = false;
-      let push = false;
       for (const [key, row] of Object.entries(remoteRows)) {
-        const local = Object.hasOwn(data.rows, key) ? data.rows[key] : null;
-        // Legacy notebooks lack timestamps. Keep the higher recorded count if both devices have the question.
+        const local = data.rows[key];
+        // Old notebooks lack timestamps. Keep the higher recorded count from the two devices.
         const baseline = key.startsWith('base:') && local && !local[0] && !row[0];
-        if (!local || (baseline ? row[2] > local[2] || (row[2] === local[2] && later(row, local)) : later(row, local))) {
-          Object.defineProperty(data.rows, key, {value: row, enumerable: true, configurable: true, writable: true});
-          data.clock = Math.max(data.clock, row[0]);
+        if (!local || (baseline ? row[2] > local[2] || (row[2] === local[2] && later(row,local)) : later(row,local))) {
+          data.rows[key] = row;
+          data.clock = Math.max(data.clock,row[0]);
           changed = true;
         }
-      }
-      for (const [key, row] of Object.entries(data.rows)) {
-        const other = Object.hasOwn(remoteRows, key) ? remoteRows[key] : null;
-        if (!other || row[0] !== other[0] || row[1] !== other[1]) { push = true; break; }
       }
       if (changed) {
         save(data);
         apply(data.rows);
       }
-      return {push, rows: data.rows};
     }
 
-    async function transfer(target, operation) {
-      if (busy) return;
-      busy = true;
+    async function transfer(operation, address, code) {
+      if (status === 'working') return;
       report('working');
       try {
-        if (!crypto.subtle || !globalThis.CompressionStream || !globalThis.DecompressionStream) throw fail('browser');
-        const remote = await credentials(target);
-        for (let attempt = 0; attempt < 6; attempt++) {
-          const snapshot = await request(remote, 'GET');
-          if (!snapshot || !Number.isSafeInteger(snapshot.revision) || snapshot.revision < 0) throw fail('server');
-          if (!snapshot.revision && operation !== 'create') throw fail('missing');
-          if (snapshot.revision && operation === 'create') throw fail('server');
-          const remoteRows = snapshot.revision ? await decrypt(snapshot.payload, remote.key) : {};
+        const target = endpoint(configuredEndpoint || address || server);
+        if (!globalThis.CompressionStream || !globalThis.DecompressionStream) throw fail('browser');
+        if (operation === 'send') {
+          if (sent?.expires > Date.now()) { report('sent'); return; }
           bootstrap();
-          const {push, rows} = merge(remoteRows);
-          if (push || !snapshot.revision) {
-            const payload = await encrypt(rows, remote.key);
-            if (!await request(remote, 'PUT', {revision: snapshot.revision, payload})) continue;
-          }
-          last = Date.now();
-          if (!link || operation !== 'refresh') link = target;
-          link.last = last;
-          write(linkKey, link);
-          report('ok');
-          return;
+          const payload = await pack(current().rows);
+          const started = Date.now();
+          const result = await request(target, 'send', {payload});
+          if (!/^\d{6}$/.test(result.code) || result.ttl !== 60) throw fail('server');
+          sent = {code:result.code,expires:started + result.ttl * 1000};
+        } else {
+          code = code.trim();
+          if (!/^\d{6}$/.test(code)) throw fail('code');
+          const result = await request(target, 'receive', {code});
+          const rows = await unpack(result.payload);
+          bootstrap();
+          merge(rows);
         }
-        throw fail('retry');
+        server = target;
+        write(endpointKey, server);
+        report(operation === 'send'?'sent':'received');
       } catch (error) {
-        const codes = ['address','code','data','network','limit','server','missing','retry','browser'];
-        report(codes.includes(error.message) ? error.message : 'error');
-      } finally {
-        busy = false;
-        if (pending) {
-          pending = false;
-          queue();
-        }
+        const codes = ['address','browser','code','data','limit','missing','network','rate','server','upgrade'];
+        report(codes.includes(error.message)?error.message:'error');
       }
     }
 
-    function refresh() {
-      if (link) transfer(link, 'refresh');
-    }
-
-    function queue() {
-      if (!link && !busy) return;
-      if (busy) {
-        pending = true;
-        return;
-      }
-      clearTimeout(timer);
-      timer = setTimeout(refresh, 500);
-    }
-
-    async function connect(operation, value) {
-      if (busy || link) return;
-      try {
-        const target = operation === 'create' ? {url: endpoint(value), secret: random(32)} : readPairingCode(value);
-        await transfer(target, operation);
-      } catch (error) { report(error.message); }
-    }
-
-    function disconnect() {
-      if (busy) return;
-      clearTimeout(timer);
-      link = null;
-      last = 0;
-      write(linkKey, null);
-      report('idle');
-    }
-
-    window.addEventListener('online', queue);
-    window.addEventListener('storage', event => {
-      if (event.key === dataKey) queue();
-      if (event.key === linkKey) {
-        link = read(linkKey);
-        last = link?.last ?? 0;
-        if (!busy) report(link ? 'ok' : 'idle');
-      }
-    });
-    document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) queue();
-    });
-    setInterval(() => { if (!document.hidden) refresh(); }, 30000);
-    queue();
-    return {connect, disconnect, edit, refresh, get rows() { return current()?.rows; },
-      get code() { return link && pairingCode(link); }, get status() { return status; }, get last() { return last; }};
+    return {transfer,edit,get endpoint(){return server;},get rows(){return current()?.rows;},
+      get sent(){return sent;},get status(){return status;}};
   }
-  return {create, random};
+  return {create,random};
 })();

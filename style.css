@@ -118,13 +118,24 @@ html[lang=en] .hero-copy{max-width:61%}
   .shortcut-help{gap:2px 9px}
 }
 
-.sync-forms{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,235px),1fr));gap:18px;margin-top:14px}
-.sync-form,.sync-code-field{display:grid;align-content:end;justify-items:start;gap:8px;min-width:0}
-.sync-form label,.sync-code-field{display:grid;gap:5px;width:100%;font-size:14px;font-weight:700}
-.sync-form label[hidden]{display:none}
-.sync-form input,.sync-code-field textarea{width:100%;border:1px solid #cbd8e9;border-radius:8px;padding:8px 10px;color:#192c4a;background:#fff;font:inherit}
-.sync-code-field{margin-top:12px}
-.sync-code-field textarea{resize:vertical;min-height:55px}
-.sync-code-field .muted{font-weight:400}
-.sync-status{margin-top:12px;color:var(--muted);font-size:13px}
-.sync-code-field + button{margin-top:8px}
+.sync-panel{padding:clamp(16px,3vw,27px)}
+.sync-banner{display:flex;align-items:center;justify-content:space-between;gap:18px}
+.sync-title{display:flex;align-items:center;flex-wrap:wrap;gap:9px 13px;margin-bottom:7px}
+.sync-title h2{margin:0}
+.sync-badge{display:inline-block;color:#335483;background:#f0f5ff;border:1px solid #d8e3f5;border-radius:20px;padding:3px 10px;font-size:13px;white-space:nowrap}
+.sync-banner p{max-width:62ch;color:var(--muted);line-height:1.6}
+.sync-banner button{flex:none;background:#172741}
+.sync-controls{border-top:1px solid var(--line);margin-top:22px;padding-top:20px}
+.sync-forms{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,235px),1fr));gap:16px}
+.sync-form{display:grid;align-content:start;justify-items:start;gap:10px;min-width:0;border:1px solid var(--line);border-radius:10px;padding:15px}
+.sync-form label,.sync-settings label{display:block;font-size:14px;font-weight:650}
+.sync-form input,.sync-settings input{width:100%;border:1px solid #cbd8e9;border-radius:8px;padding:8px 10px;color:#192c4a;background:#fff;font:inherit}
+.sync-settings{margin-top:18px;color:var(--muted);font-size:14px}
+.sync-settings summary{cursor:pointer}
+.sync-settings label{margin:8px 0 4px}
+.sync-ticket{width:100%}
+.sync-ticket input{margin:4px 0;font-size:26px;font-weight:750;letter-spacing:.2em;font-variant-numeric:tabular-nums}
+.sync-ticket button{margin-top:7px}
+.sync-status{margin-top:12px;color:var(--muted);font-size:14px}
+.sync-status:empty{display:none}
+@media(max-width:650px){.sync-banner{align-items:flex-start;flex-direction:column}}
